@@ -20,6 +20,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/wait.h>
+#include <poll.h>
+#include <signal.h>
 
 #define FILE_DIRECTORY "../TextFileFolder/"
 
@@ -56,7 +58,7 @@ perror("Cannot connect to server");
 static int isFileAvailable(const char *request){
 char response[MAX_LINE]; //A buffer to hold the response that the client gets from the server
 
-if(send(network_socket, request, strlen(request), 0) < 0){ // Attempt to send request to server
+if(dprintf(network_socket, "STATUS %s\n", request) < 0){ // Attempt to send request to server
     perror("Send failed");
     return -1;
 } 
@@ -82,7 +84,7 @@ return -1;
 
 
 void availableFiles(){
-    char request[] = "LIST";
+    char request[] = "LIST\n";
     char file_list[MAX_LINE]; //Holds the file list
     send(network_socket, request, strlen(request), 0);
 
@@ -133,12 +135,16 @@ return 0;
 
 int nanoFile(char fileName[]){ //receives the original file, creates the temporary copy, and launches Nano
 
-if(isFileAvailable(fileName) != 1){
+int availability = isFileAvailable(fileName);
+if(availability == 0){ //Deadlock prevention: the new user takes the file and the current user gets kicked out
+     printf("%s is being edited by another user. Taking it over, they will be kicked out.\n", fileName);
+}
+if(availability == -1){
      fprintf(stderr, "Error: Could not open the file.\n");
      return 0;
 }
 char openMessage[MAX_LINE];
-snprintf(openMessage, sizeof(openMessage), "OPEN %s", fileName);
+snprintf(openMessage, sizeof(openMessage), "OPEN %s\n", fileName);
 
 //Send message to server to open a file name
 send(network_socket, openMessage, strlen(openMessage), 0);
@@ -151,7 +157,7 @@ if (recvBytes(&fileSize, sizeof(fileSize)) == -1) {
     fprintf(stderr, "Unable to receive file size.\n");
     return 0;
 }
-    char *fileContents = malloc(fileSize); //Allocate enough memory for the file contents
+    char *fileContents = malloc(fileSize + 1); //Allocate enough memory for the file contents (+1 so an empty file still gets memory)
     if(fileContents == NULL){
         perror("Memory Allocation failed");
         return 0;
@@ -173,8 +179,6 @@ if (recvBytes(fileContents, fileSize) == -1) {
     }
 
     // Write received contents into temporary file
-    ssize_t tempBytes = write(tempFileSocket, fileContents, fileSize);
-
     size_t totalBytesWritten = 0;
 
     while (totalBytesWritten < fileSize) {
@@ -185,7 +189,7 @@ if (recvBytes(fileContents, fileSize) == -1) {
         close(tempFileSocket);
         free(fileContents);
         unlink(tempFileName);
-        return;
+        return 0;
     }
     totalBytesWritten += (size_t)bytesWritten;
     }
@@ -202,7 +206,27 @@ if (recvBytes(fileContents, fileSize) == -1) {
    _exit(1); //Exit for good, don't want child process executing rest of program
 
     }else if( pid > 0){ //process is a parent
-    waitpid(pid, NULL, 0); //Wait for child process to finish
+    // Wait for nano to finish, but check the server every 200ms. While we're in nano the server
+    // only sends something if another user opened this file (KICK) or the server went down.
+    while(waitpid(pid, NULL, WNOHANG) == 0){
+        struct pollfd server = { network_socket, POLLIN, 0 };
+        if(poll(&server, 1, 200) > 0){
+            char kickMessage[MAX_LINE];
+            int kickBytes = recv(network_socket, kickMessage, sizeof(kickMessage), 0);
+            kill(pid, SIGTERM); //nano writes any unsaved changes to <file>.save, restores the terminal and exits
+            waitpid(pid, NULL, 0);
+            if(kickBytes <= 0){ //server went down, nowhere to save to
+                fprintf(stderr, "\nLost connection to the server.\n");
+                exit(1);
+            }
+            // If nano had unsaved changes, they're in <tempfile>.save, so make that the file we send back
+            char emergencyFile[MAX_LINE];
+            snprintf(emergencyFile, sizeof(emergencyFile), "%s.save", tempFileName);
+            rename(emergencyFile, tempFileName); //does nothing if there was no .save file
+            printf("\nAnother user opened %s. Saving your changes and closing your nano.\n", fileName);
+            return 1; //main() calls nanoCloseSequence next, which sends the file to the server
+        }
+    }
 
     }else{ //fork has failed
     perror("Unable to fork the process");
@@ -248,6 +272,7 @@ FILE *updatedFile = fopen(currTempFile, "rb"); // The edited file contents are r
     fclose(updatedFile);
 
     // Send updated file size to server
+send(network_socket, "SAVE\n", 5, 0); //Tells the server that the size and contents of the edited file come next
 send(network_socket, &updatedFileSize, sizeof(updatedFileSize), 0);
 
     // Send updated file contents to server
@@ -265,7 +290,14 @@ send(network_socket, &updatedFileSize, sizeof(updatedFileSize), 0);
 
     saveConfirmation[confirmationBytes] = '\0';
 
-    if(strncmp(saveConfirmation, "SAVED", 5) != 0){
+    // If another user opened the file right as we closed nano, a KICK arrives before the reply; skip past it
+    while(strncmp(saveConfirmation, "KICK", 4) == 0 && strstr(saveConfirmation, "SAVED") == NULL){
+        confirmationBytes = recv(network_socket, saveConfirmation, sizeof(saveConfirmation) - 1, 0);
+        if(confirmationBytes <= 0) break;
+        saveConfirmation[confirmationBytes] = '\0';
+    }
+
+    if(strstr(saveConfirmation, "SAVED") == NULL){
         perror("Unable to receive confirmation of save from server");
         free(updatedFileContents);
         return;
