@@ -19,6 +19,7 @@
 #include <dirent.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/wait.h>
 
 #define FILE_DIRECTORY "../TextFileFolder/"
 
@@ -28,7 +29,8 @@
 #define END_MARKER   ".END."     //this is the marker that indicates the end of a server response
 
 int network_socket;
-static void connectToServer(void){
+char currTempFile[MAX_LINE];
+static void connectToServer(const char *host, int port){
 struct sockaddr_in server_address;
 network_socket = socket(AF_INET, SOCK_STREAM, 0); //Ask the OS to create a new TCP socket
 
@@ -40,9 +42,9 @@ if(network_socket < 0){
 memset(&server_address, 0, sizeof(server_address)); //allocate RAM to the connection according to its size
 
 server_address.sin_family = AF_INET; //Tells the server that we are using a standard IPv4 address
-server_address.sin_port = htons(PORT); //Tells the server what port to start listening on (converts port number into network byte order)
+server_address.sin_port = htons(port); //Tells the server what port to start listening on (converts port number into network byte order)
 
-inet_pton(AF_INET, DEFAULT_HOST, &server_address.sin_addr); //Converts the IPv4 into binary and saves it to the server address variable
+inet_pton(AF_INET, host, &server_address.sin_addr); //Converts the IPv4 into binary and saves it to the server address variable
 
 if(connect(network_socket, (struct sockaddr*)&server_address, sizeof(server_address)) < 0){ //Attempt to connect with the server at the address and port specified
 perror("Cannot connect to server");
@@ -114,73 +116,191 @@ char *separator = strchr(file, ':');
 
 }
 
-void nanoFile(char fileName[], int client_fd){ //User opens file once selected and can edit
+int recvBytes(void* byteBuffer, size_t msgLen){
+size_t totalBytesReceived = 0;
 
-if(isFileAvailable(fileName) == 0){
-     dprintf(client_fd, "Error: Could not open the file.\n");
-     return;
+while(totalBytesReceived < msgLen){
+    ssize_t newBytesReceived = recv(network_socket, (char*)byteBuffer + totalBytesReceived, msgLen - totalBytesReceived, 0); //which connection to receive data from, converts byte buffer to a char pointer and add one byte at a time - moves the pointer however many bytes we currently have, how many bytes are left  
+
+    if (newBytesReceived <= 0) {
+            return -1;
+        }
+
+    totalBytesReceived += (size_t) newBytesReceived;
+}
+return 0;
 }
 
- DIR *currDirectory = opendir(FILE_DIRECTORY);
- struct dirent *entry;
- struct dirent *currFile;
- while((entry =readdir(currDirectory)) != NULL){
-        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) { //d_name = actual name of the file, entry->d_name allows access to that name starting from the pointer
-            if(strncmp(entry->d_name, fileName, sizeof(fileName)) == 0){
-               currFile = entry;
-            }
-        }
+int nanoFile(char fileName[]){ //receives the original file, creates the temporary copy, and launches Nano
+
+if(isFileAvailable(fileName) != 1){
+     fprintf(stderr, "Error: Could not open the file.\n");
+     return 0;
+}
+char openMessage[MAX_LINE];
+snprintf(openMessage, sizeof(openMessage), "OPEN %s", fileName);
+
+//Send message to server to open a file name
+send(network_socket, openMessage, strlen(openMessage), 0);
+
+    //Receive server's response
+    size_t fileSize; //This is where the number of bytes will be stored
+
+    // Receive the file size from the server
+if (recvBytes(&fileSize, sizeof(fileSize)) == -1) {
+    fprintf(stderr, "Unable to receive file size.\n");
+    return 0;
+}
+    char *fileContents = malloc(fileSize); //Allocate enough memory for the file contents
+    if(fileContents == NULL){
+        perror("Memory Allocation failed");
+        return 0;
     }
-    closedir(currDirectory);
-
- // Initializes an existing section of memory to the size of the current file
-    int *ptr = (int *)malloc(sizeof(currFile));
-
-    if (ptr == NULL) {
-        return 1; // Allocation failed
-    }
-
-    char full_nano[256];
-    snprintf(full_nano, sizeof(full_nano), "nano %s", FILE_DIRECTORY, fileName);
-    system(full_nano);
+// Receive the actual file contents
+if (recvBytes(fileContents, fileSize) == -1) {
+    fprintf(stderr, "Unable to receive file contents.\n");
+    free(fileContents);
+    return 0;
 }
 
-void nanoCloseSequence(char *save_request[]){ // The sequence of events that occur when the user closes a file
-send(network_socket,save_request, strlen(save_request), 0); //Sends the file name of the file the client wants saved
-DIR *currDirectory = opendir(FILE_DIRECTORY);
- struct dirent *entry;
- struct dirent *currFile;
- while((entry =readdir(currDirectory)) != NULL){
-        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) { //d_name = actual name of the file, entry->d_name allows access to that name starting from the pointer
-            if(strncmp(entry->d_name, save_request, sizeof(save_request)) == 0){
-               currFile = entry;
-            }
-        }
-    }
-    closedir(currDirectory);
-free(currFile); //Free the RAM allocated to the file
-closef(save_request);
-send(network_socket, currFile, strlen(currFile), 0);
+    // Create temporary file to write file into
+    char tempFileName[] = "/tmp/shared_file_XXXXXX"; //Needs six X characters at the end of the file name to generate unique file names (ex: shared_file_1 or shared_file_10)
+    int tempFileSocket = mkstemp(tempFileName);
 
+    if(tempFileSocket == -1){
+        perror("Temp file cannot be created");
+        return 0;
+    }
+
+    // Write received contents into temporary file
+    ssize_t tempBytes = write(tempFileSocket, fileContents, fileSize);
+
+    size_t totalBytesWritten = 0;
+
+    while (totalBytesWritten < fileSize) {
+    ssize_t bytesWritten = write(tempFileSocket, fileContents + totalBytesWritten, fileSize - totalBytesWritten);
+
+    if (bytesWritten <= 0) {
+        perror("Unable to write file contents");
+        close(tempFileSocket);
+        free(fileContents);
+        unlink(tempFileName);
+        return;
+    }
+    totalBytesWritten += (size_t)bytesWritten;
+    }
+    close(tempFileSocket);
+    free(fileContents);
+
+    strcpy(currTempFile, tempFileName);
+    // Launch Nano on temporary file
+    pid_t pid = fork(); //Create process ID
+    if(pid == 0){ //process is a child
+    execlp("nano", "nano", tempFileName, (char *) NULL); //This launches nano with the file requested
+
+    perror("Unable to launch nano"); //Errors only if nano did not launch
+   _exit(1); //Exit for good, don't want child process executing rest of program
+
+    }else if( pid > 0){ //process is a parent
+    waitpid(pid, NULL, 0); //Wait for child process to finish
+
+    }else{ //fork has failed
+    perror("Unable to fork the process");
+    return 0;
+    }
+    return 1;
+}
+
+void nanoCloseSequence(char *fileName){ //reads the edited temporary file and sends the updated contents to the server
+
+FILE *updatedFile = fopen(currTempFile, "rb"); // The edited file contents are read in binary
+
+    if(updatedFile == NULL){
+        perror("Unable to open updated file");
+        return;
+    }
+
+    fseek(updatedFile,0, SEEK_END); //Moves file pointer to end of edited file
+    long updatedFileSize = ftell(updatedFile); //Tells how many bits from start to end of edited file
+    rewind(updatedFile);//Moves file pointer back to beginning of the edited file
+
+    if(updatedFileSize < 0){
+        perror("Unable to read size of file");
+        fclose(updatedFile);
+        return;
+    }
+    char* updatedFileContents = malloc(updatedFileSize); //Allocate memory for the bytes of the edited file
+
+    if(updatedFileContents == NULL && updatedFileSize > 0){
+        perror("Cannot allocate memory for updated file");
+        fclose(updatedFile);
+        return;
+    }
+    size_t updatedBytes = fread(updatedFileContents, 1, (size_t) updatedFileSize, updatedFile); //destination (store in updatedFileContents), item_size (1 byte each), number_of_items (as many items as in updatedFileSize), file (updatedFile)
+
+    if(updatedBytes != (size_t)updatedFileSize){ //Ensure all the bytes were read
+        fprintf(stderr, "Could not read the entire file\n"); //Standard error
+        free(updatedFileContents);
+        fclose(updatedFile);
+        return;
+    }
+
+    fclose(updatedFile);
+
+    // Send updated file size to server
+send(network_socket, &updatedFileSize, sizeof(updatedFileSize), 0);
+
+    // Send updated file contents to server
+    send(network_socket, updatedFileContents, (size_t)updatedFileSize, 0);
+
+    // Wait for server's save confirmation
+    char saveConfirmation[MAX_LINE];
+    int confirmationBytes = recv(network_socket, saveConfirmation, sizeof(saveConfirmation) - 1, 0);
+
+    if (confirmationBytes <= 0){
+        fprintf(stderr, "Could not confirm save\n"); //Standard error
+        free(updatedFileContents);
+        return;
+    }
+
+    saveConfirmation[confirmationBytes] = '\0';
+
+    if(strncmp(saveConfirmation, "SAVED", 5) != 0){
+        perror("Unable to receive confirmation of save from server");
+        free(updatedFileContents);
+        return;
+    }
+
+    free(updatedFileContents); //Free Resources
+    unlink(currTempFile);// Delete temporary file
 }
 
 int main(int argc, char *argv[]) {
-    connectToServer();
-while(1){
+    const char *host = (argc > 1) ? argv[1] : DEFAULT_HOST; //default host is localhost, take argument if provided
+    int port         = (argc > 2) ? atoi(argv[2]) : PORT; //default port is 5001, take argument if provided
+    int interactive = isatty(STDIN_FILENO);
+
+    connectToServer(host, port);
+    char readCmmand[MAX_LINE];
+    for (;;) { //for ever loop
+    char file_name[MAX_LINE];
+        if (interactive) { 
+            printf("> "); fflush(stdout); 
+        }
     char user_response[10];
     printf("Would you like to access a file (y/n): ");
-    scanf("%9s", &user_response);
-    if(strncmp(user_response, "yes", 3) == 0){
-        char file_name[] = "";
-availableFiles();
-printf("Please enter the file you would like to access: ");
-scanf("%1023s", &file_name);
-nanoFile(file_name, network_socket);
-nanoCloseSequence(file_name);
-    }else{
-        dprintf(network_socket, "Client quitting program");
-        close(network_socket);
-        return 0;
+    scanf("%9s", user_response);
+    if(strncmp(user_response, "y", 1) == 0){
+    availableFiles();
+    printf("Please enter the file you would like to access: ");
+    scanf("%1023s", file_name);
+    if(nanoFile(file_name) == 1){
+        nanoCloseSequence(file_name);
     }
-}
+    }else{
+        dprintf(network_socket, "QUIT");
+        close(network_socket);
+        break;
+    }
+    }
 }
