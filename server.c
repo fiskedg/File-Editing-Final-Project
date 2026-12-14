@@ -388,7 +388,7 @@ void saveFile(int client_fd) {
     } else {
         char path[512];
         snprintf(path, sizeof(path), "%s%s", FILE_DIRECTORY, open_files[i]);
-        FILE *file = fopen(path, "wb");
+        FILE *file = fopen(path, "ab");
         if (file != NULL) {
             fwrite(contents, 1, size, file);
             fclose(file);
